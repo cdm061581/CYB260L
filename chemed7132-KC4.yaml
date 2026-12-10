@@ -1,0 +1,418 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  ECPI Assignment 4.4 - Primary disaster recovery region (us-west-2).
+  Deploy the backup template first and pass its outputs to this stack.
+
+Parameters:
+  BackupNlbArn:
+    Type: String
+    Description: ARN output from the backup-region template.
+  BackupRegion:
+    Type: String
+    Default: us-east-1
+    Description: Region where the backup Network Load Balancer is deployed.
+  BackupBucketArn:
+    Type: String
+    Description: ARN output from the backup-region S3 destination bucket.
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small, t3.medium]
+  BucketSuffix:
+    Type: String
+    Default: kc4
+    AllowedPattern: '^[a-z0-9-]{3,12}$'
+    Description: Short lowercase suffix that makes the primary S3 bucket name unique within your account and region.
+
+Resources:
+  # -------------------- Primary network --------------------
+  PrimaryVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.10.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: ECPI-Primary-VPC
+
+  PrimaryIGW:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: ECPI-Primary-IGW
+
+  PrimaryIGWAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref PrimaryVPC
+      InternetGatewayId: !Ref PrimaryIGW
+
+  PrimaryPublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref PrimaryVPC
+      CidrBlock: 10.10.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: ECPI-Primary-Public-A
+
+  PrimaryPublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref PrimaryVPC
+      CidrBlock: 10.10.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: ECPI-Primary-Public-B
+
+  PrimaryRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref PrimaryVPC
+
+  PrimaryDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: PrimaryIGWAttachment
+    Properties:
+      RouteTableId: !Ref PrimaryRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref PrimaryIGW
+
+  PrimarySubnetARouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrimaryPublicSubnetA
+      RouteTableId: !Ref PrimaryRouteTable
+
+  PrimarySubnetBRouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrimaryPublicSubnetB
+      RouteTableId: !Ref PrimaryRouteTable
+
+  # -------------------- Security group and load balancer --------------------
+  PrimaryLoadBalancerSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Permit HTTP from internet to primary Network Load Balancer.
+      VpcId: !Ref PrimaryVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  PrimaryInstanceSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP only from the primary load balancer security group.
+      VpcId: !Ref PrimaryVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref PrimaryLoadBalancerSG
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  PrimaryEIPA:
+    Type: AWS::EC2::EIP
+    DependsOn: PrimaryIGWAttachment
+    Properties:
+      Domain: vpc
+
+  PrimaryEIPB:
+    Type: AWS::EC2::EIP
+    DependsOn: PrimaryIGWAttachment
+    Properties:
+      Domain: vpc
+
+  PrimaryNLB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: network
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      SecurityGroups:
+        - !Ref PrimaryLoadBalancerSG
+      LoadBalancerAttributes:
+        - Key: load_balancing.cross_zone.enabled
+          Value: 'true'
+      SubnetMappings:
+        - SubnetId: !Ref PrimaryPublicSubnetA
+          AllocationId: !GetAtt PrimaryEIPA.AllocationId
+        - SubnetId: !Ref PrimaryPublicSubnetB
+          AllocationId: !GetAtt PrimaryEIPB.AllocationId
+      Tags:
+        - Key: Name
+          Value: ECPI-Primary-NLB
+
+  PrimaryTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref PrimaryVPC
+      Protocol: TCP
+      Port: 80
+      TargetType: instance
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /
+      HealthCheckPort: traffic-port
+
+  PrimaryListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref PrimaryNLB
+      Protocol: TCP
+      Port: 80
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref PrimaryTargetGroup
+
+  # -------------------- S3 source bucket and replication permissions --------------------
+  S3ReplicationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: sts:AssumeRole
+
+  S3ReplicationPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: ECPI-S3-CrossRegion-Replication
+      Roles:
+        - !Ref S3ReplicationRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - s3:GetReplicationConfiguration
+              - s3:ListBucket
+            # Use the same deterministic bucket name as PrimaryBackupBucket.
+            # This avoids a Ref/GetAtt dependency from this policy back to the bucket.
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::ecpi-${AWS::AccountId}-${AWS::Region}-${BucketSuffix}-primary'
+          - Effect: Allow
+            Action:
+              - s3:GetObjectVersionForReplication
+              - s3:GetObjectVersionAcl
+              - s3:GetObjectVersionTagging
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::ecpi-${AWS::AccountId}-${AWS::Region}-${BucketSuffix}-primary/*'
+          - Effect: Allow
+            Action:
+              - s3:ReplicateObject
+              - s3:ReplicateDelete
+              - s3:ReplicateTags
+            Resource: !Sub '${BackupBucketArn}/*'
+
+  PrimaryBackupBucket:
+    Type: AWS::S3::Bucket
+    # The bucket waits for its replication permissions, but those permissions
+    # use the deterministic bucket ARN above rather than Ref/GetAtt to this bucket.
+    # This removes the circular dependency.
+    DependsOn: S3ReplicationPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub 'ecpi-${AWS::AccountId}-${AWS::Region}-${BucketSuffix}-primary'
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      ReplicationConfiguration:
+        Role: !GetAtt S3ReplicationRole.Arn
+        Rules:
+          - Id: ReplicateEBSBackupObjectsToBackupRegion
+            Status: Enabled
+            Filter:
+              Prefix: ebs-data/
+            Destination:
+              Bucket: !Ref BackupBucketArn
+              StorageClass: STANDARD
+
+  # -------------------- EC2 instance permissions for scheduled S3 backup --------------------
+  PrimaryEC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+
+  PrimaryEC2S3Policy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: ECPI-Write-EBS-Backup-Data-To-S3
+      Roles:
+        - !Ref PrimaryEC2Role
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - s3:PutObject
+              - s3:AbortMultipartUpload
+            Resource: !Sub '${PrimaryBackupBucket.Arn}/ebs-data/*'
+          - Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt PrimaryBackupBucket.Arn
+
+  PrimaryInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref PrimaryEC2Role
+
+  # -------------------- Launch template, Auto Scaling Group, and warm standby --------------------
+  PrimaryLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    DependsOn: PrimaryEC2S3Policy
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Sub '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt PrimaryInstanceProfile.Arn
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: true
+            Groups:
+              - !Ref PrimaryInstanceSG
+        BlockDeviceMappings:
+          - DeviceName: /dev/sdf
+            Ebs:
+              VolumeSize: 20
+              VolumeType: gp3
+              Encrypted: true
+              DeleteOnTermination: true
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            dnf install -y httpd awscli
+            systemctl enable --now httpd
+            echo "ECPI Primary Disaster Recovery Server" > /var/www/html/index.html
+            mkdir -p /data
+            DATA_DEVICE=$(lsblk -dpno NAME,TYPE | awk '$2=="disk"{print $1}' | tail -n 1)
+            if [ -n "$DATA_DEVICE" ]; then
+              mkfs -t xfs "$DATA_DEVICE" || true
+              mount "$DATA_DEVICE" /data || true
+              echo "$DATA_DEVICE /data xfs defaults,nofail 0 2" >> /etc/fstab
+            fi
+            # Copy EBS data files to S3 every 15 minutes.
+            echo "*/15 * * * * root aws s3 sync /data/ s3://${PrimaryBackupBucket}/ebs-data/" > /etc/cron.d/ebs-s3-backup
+            chmod 644 /etc/cron.d/ebs-s3-backup
+
+  PrimaryASG:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      MinSize: '1'
+      DesiredCapacity: '1'
+      MaxSize: '2'
+      VPCZoneIdentifier:
+        - !Ref PrimaryPublicSubnetA
+        - !Ref PrimaryPublicSubnetB
+      TargetGroupARNs:
+        - !Ref PrimaryTargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 180
+      LaunchTemplate:
+        LaunchTemplateId: !Ref PrimaryLaunchTemplate
+        Version: !GetAtt PrimaryLaunchTemplate.LatestVersionNumber
+      Tags:
+        - Key: Name
+          Value: ECPI-Primary-ASG-Instance
+          PropagateAtLaunch: true
+
+  PrimaryWarmPool:
+    Type: AWS::AutoScaling::WarmPool
+    Properties:
+      AutoScalingGroupName: !Ref PrimaryASG
+      MinSize: 1
+      MaxGroupPreparedCapacity: 2
+      PoolState: Stopped
+
+  # -------------------- Global Accelerator for cross-region failover --------------------
+  DisasterRecoveryAccelerator:
+    Type: AWS::GlobalAccelerator::Accelerator
+    Properties:
+      Name: ECPI-Disaster-Recovery-Accelerator
+      Enabled: true
+      IpAddressType: IPV4
+
+  DisasterRecoveryListener:
+    Type: AWS::GlobalAccelerator::Listener
+    Properties:
+      AcceleratorArn: !Ref DisasterRecoveryAccelerator
+      Protocol: TCP
+      PortRanges:
+        - FromPort: 80
+          ToPort: 80
+
+  PrimaryEndpointGroup:
+    Type: AWS::GlobalAccelerator::EndpointGroup
+    DependsOn: PrimaryListener
+    Properties:
+      ListenerArn: !Ref DisasterRecoveryListener
+      EndpointGroupRegion: !Ref AWS::Region
+      HealthCheckProtocol: TCP
+      HealthCheckPort: 80
+      HealthCheckIntervalSeconds: 30
+      ThresholdCount: 3
+      EndpointConfigurations:
+        - EndpointId: !Ref PrimaryNLB
+          Weight: 128
+          ClientIPPreservationEnabled: true
+
+  BackupEndpointGroup:
+    Type: AWS::GlobalAccelerator::EndpointGroup
+    Properties:
+      ListenerArn: !Ref DisasterRecoveryListener
+      EndpointGroupRegion: !Ref BackupRegion
+      HealthCheckProtocol: TCP
+      HealthCheckPort: 80
+      HealthCheckIntervalSeconds: 30
+      ThresholdCount: 3
+      EndpointConfigurations:
+        - EndpointId: !Ref BackupNlbArn
+          Weight: 128
+          ClientIPPreservationEnabled: true
+
+Outputs:
+  PrimaryLoadBalancerPublicIP1:
+    Description: First static public IP address assigned to the primary Network Load Balancer.
+    Value: !Ref PrimaryEIPA
+
+  PrimaryLoadBalancerPublicIP2:
+    Description: Second static public IP address assigned to the primary Network Load Balancer.
+    Value: !Ref PrimaryEIPB
+
+  GlobalAcceleratorDNSName:
+    Description: DNS name clients can use to reach the disaster recovery application.
+    Value: !GetAtt DisasterRecoveryAccelerator.DnsName
+
+  PrimaryS3BucketName:
+    Description: S3 bucket receiving scheduled EBS data backups.
+    Value: !Ref PrimaryBackupBucket
